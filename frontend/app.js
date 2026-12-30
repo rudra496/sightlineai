@@ -41,6 +41,21 @@ let listening = false;
 let conversationSessionId = null;
 
 /* ─── Utility ─── */
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function clampRiskScore(score, fallback = 50) {
+  const num = Number(score);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
 function debounce(fn, ms = 300) {
   let timer;
   return function (...args) {
@@ -112,7 +127,7 @@ function renderResponse(data) {
     ["Confidence notes", data.confidence_notes],
   ];
 
-  const riskScore = data.risk_score ?? 50;
+  const riskScore = clampRiskScore(data.risk_score, 50);
   const riskHtml = `
     <div class="risk-bar-container">
       <span class="risk-bar-label">Risk ${riskScore}/100</span>
@@ -122,7 +137,7 @@ function renderResponse(data) {
     </div>`;
 
   responseGrid.innerHTML = blocks
-    .map(([title, value]) => `<article class="response-card"><strong>${title}</strong><p>${value || "--"}</p></article>`)
+    .map(([title, value]) => `<article class="response-card"><strong>${escapeHtml(title)}</strong><p>${escapeHtml(value || "--")}</p></article>`)
     .join("");
 
   responseGrid.insertAdjacentHTML("afterbegin", riskHtml);
@@ -130,7 +145,7 @@ function renderResponse(data) {
   if (data.image_summary) {
     responseGrid.insertAdjacentHTML(
       "beforeend",
-      `<article class="response-card"><strong>Image summary</strong><p>${data.image_summary}</p></article>`,
+      `<article class="response-card"><strong>Image summary</strong><p>${escapeHtml(data.image_summary)}</p></article>`,
     );
   }
 
@@ -162,13 +177,13 @@ function renderAccessibilityScore(data) {
   document.getElementById("overallScore").textContent = `${data.overall_score}/100`;
 
   const cuesEl = document.getElementById("sensoryCues");
-  if (data.sensory_cues.length) {
-    cuesEl.innerHTML = `<strong>Sensory cues:</strong> ${data.sensory_cues.map(c => `<span class="cue-tag">${c}</span>`).join(" ")}`;
+  if (Array.isArray(data.sensory_cues) && data.sensory_cues.length) {
+    cuesEl.innerHTML = `<strong>Sensory cues:</strong> ${data.sensory_cues.map(c => `<span class="cue-tag">${escapeHtml(c)}</span>`).join(" ")}`;
   }
 
   const recsEl = document.getElementById("recommendations");
-  if (data.recommendations.length) {
-    recsEl.innerHTML = `<strong>Recommendations:</strong><ul>${data.recommendations.map(r => `<li>${r}</li>`).join("")}</ul>`;
+  if (Array.isArray(data.recommendations) && data.recommendations.length) {
+    recsEl.innerHTML = `<strong>Recommendations:</strong><ul>${data.recommendations.map(r => `<li>${escapeHtml(r)}</li>`).join("")}</ul>`;
   }
 }
 
@@ -389,11 +404,12 @@ function renderHistory() {
   }
 
   historyList.innerHTML = items.map((item, idx) => {
-    const riskScore = item.guidance?.risk_score;
+    const riskScore = item.guidance?.risk_score != null ? clampRiskScore(item.guidance.risk_score) : null;
     const riskHtml = riskScore != null ? `<span class="risk-bar-container"><span class="risk-bar-label">Risk ${riskScore}</span><span class="risk-bar"><span class="risk-bar-fill ${riskLevel(riskScore)}" style="width:${riskScore}%"></span></span></span>` : "";
+    const createdLabel = escapeHtml(new Date(item.created_at).toLocaleString());
     return `<li class="history-item">
-      <strong>${item.pinned ? "📌 " : ""}${item.favorite ? "⭐ " : ""}${new Date(item.created_at).toLocaleString()}</strong>
-      <p>${item.scene}</p>${riskHtml}
+      <strong>${item.pinned ? "📌 " : ""}${item.favorite ? "⭐ " : ""}${createdLabel}</strong>
+      <p>${escapeHtml(item.scene)}</p>${riskHtml}
       <div class="actions">
         <button class="btn ghost history-restore" data-index="${idx}">Restore</button>
         <button class="btn ghost history-pin" data-index="${idx}">${item.pinned ? "📌 Pinned" : "Pin"}</button>

@@ -142,16 +142,32 @@ else:
     )
 
 # ---------------------------------------------------------------------------
-# Rate limiter (in-memory, 60 req/min per IP)
+# Rate limiter (bounded in-memory, 60 req/min per IP)
 # ---------------------------------------------------------------------------
 _rate_store: dict[str, list[float]] = defaultdict(list)
 RATE_LIMIT = 60
 RATE_WINDOW = 60.0
+MAX_RATE_BUCKETS = 10_000
+_last_rate_sweep = 0.0
+_REQUEST_ID_RE = None
+
+
+def _sweep_rate_store(now: float) -> None:
+    global _last_rate_sweep
+    if now - _last_rate_sweep < RATE_WINDOW and len(_rate_store) < MAX_RATE_BUCKETS:
+        return
+    _last_rate_sweep = now
+    stale = [ip for ip, ts in _rate_store.items() if not ts or now - ts[-1] >= RATE_WINDOW]
+    for ip in stale:
+        _rate_store.pop(ip, None)
+    while len(_rate_store) >= MAX_RATE_BUCKETS:
+        _rate_store.pop(next(iter(_rate_store)), None)
 
 
 def _rate_check(client_ip: str) -> bool:
     """Return True if the request is allowed."""
     now = time.time()
+    _sweep_rate_store(now)
     timestamps = _rate_store.get(client_ip, [])
     timestamps = [t for t in timestamps if now - t < RATE_WINDOW]
     if len(timestamps) >= RATE_LIMIT:
@@ -162,6 +178,16 @@ def _rate_check(client_ip: str) -> bool:
     return True
 
 
+def _safe_request_id(raw_value: str | None) -> str:
+    global _REQUEST_ID_RE
+    if _REQUEST_ID_RE is None:
+        import re as _re
+        _REQUEST_ID_RE = _re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+    if raw_value and _REQUEST_ID_RE.match(raw_value):
+        return raw_value
+    return str(uuid4())
+
+
 # ---------------------------------------------------------------------------
 # Middleware: request ID, secure headers, rate limiting, request size
 # ---------------------------------------------------------------------------
@@ -170,7 +196,7 @@ MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MB
 
 @app.middleware("http")
 async def security_middleware(request: Request, call_next) -> Response:
-    request_id = request.headers.get("X-Request-ID", str(uuid4()))
+    request_id = _safe_request_id(request.headers.get("X-Request-ID"))
     request.state.request_id = request_id
 
     client_ip = request.client.host if request.client else "unknown"
@@ -184,11 +210,19 @@ async def security_middleware(request: Request, call_next) -> Response:
 
     if request.url.path != "/api/analyze-image":
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > MAX_BODY_BYTES:
-            return JSONResponse(
-                status_code=413,
-                content={"error": "payload_too_large", "detail": f"Request body exceeds {MAX_BODY_BYTES} bytes.", "request_id": request_id},
-            )
+        if content_length is not None:
+            try:
+                parsed_length = int(content_length)
+            except (ValueError, TypeError):
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "invalid_content_length", "detail": "Malformed Content-Length header.", "request_id": request_id},
+                )
+            if parsed_length < 0 or parsed_length > MAX_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413 if parsed_length > MAX_BODY_BYTES else 400,
+                    content={"error": "payload_too_large" if parsed_length > MAX_BODY_BYTES else "invalid_content_length", "detail": f"Request body exceeds {MAX_BODY_BYTES} bytes." if parsed_length > MAX_BODY_BYTES else "Invalid Content-Length value.", "request_id": request_id},
+                )
 
     logger.info("[%s] %s %s", request_id, request.method, request.url.path)
     response = await call_next(request)
